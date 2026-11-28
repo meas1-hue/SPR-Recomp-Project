@@ -1128,12 +1128,18 @@ static uint64_t s_wb_cmp;   // write-back: bytes compared (shadow_lock, since th
 // write-back of it compares all of it, and a difference found beyond the narrowed end raises hwm (logged). Bytes the
 // GPU wrote past it reach guest memory up to WB_FULL_EVERY - 1 write-backs late; the GPU itself reads the shadow and
 // sees them at once. DKB_WB_NARROW=0: compare every span whole, as before.
+// hwm only grew, so one write near the end of a span (seen in Raiders as "written extent 0 -> 54687 KiB", issue #46)
+// made every later write-back compare the whole span again for the rest of the session. TOTK_WB_DECAY=1 lets it come
+// back down: over WB_DECAY_FULLS whole compares in a row, the end of the last differing page is tracked (peak), and when
+// that stays at half of hwm or less, hwm becomes peak. The whole compares still come every WB_FULL_EVERY-th write-back,
+// so the bound above (bytes past the narrowed end reach guest memory at most WB_FULL_EVERY - 1 write-backs late) holds.
 #define WB_NARROW_MIN (8ull << 20)
 #define WB_FULL_EVERY 8
+#define WB_DECAY_FULLS 8
 #define WB_SPANS 16
-typedef struct { uint64_t addr, size, hwm, n; } WbSpan;
+typedef struct { uint64_t addr, size, hwm, n, peak, fulls; } WbSpan;
 static WbSpan wb_span[WB_SPANS];
-static int wb_narrow = -1, nwb_span;
+static int wb_narrow = -1, wb_decay = -1, nwb_span;
 static volatile int64_t s_wb_grew;   // extent changes logged
 
 // shadow_lock held: how many bytes of [addr, addr+size) this write-back compares.
@@ -1146,7 +1152,7 @@ static uint64_t wb_limit(uint64_t addr, uint64_t size, WbSpan **out) {
         if (wb_span[i].addr == addr && wb_span[i].size == size) { sp = &wb_span[i]; break; }
     if (!sp) {
         int i = nwb_span < WB_SPANS ? nwb_span++ : (int)(addr >> 12) % WB_SPANS;   // full: replace one
-        wb_span[i] = (WbSpan){addr, size, 0, 0};
+        wb_span[i] = (WbSpan){addr, size, 0, 0, 0, 0};
         sp = &wb_span[i];
     }
     *out = sp;
@@ -1154,6 +1160,35 @@ static uint64_t wb_limit(uint64_t addr, uint64_t size, WbSpan **out) {
     uint64_t margin = sp->hwm / 2 > (256u << 10) ? sp->hwm / 2 : (256u << 10);
     uint64_t lim = (sp->hwm + margin + 4095) & ~4095ull;
     return lim < size ? lim : size;
+}
+
+// shadow_lock held, after a write-back of sp's span: last is the end of the last differing page it found, full whether
+// it compared the whole span. Raises hwm to last (logged); with TOTK_WB_DECAY=1 also lowers it (narrowed write-back,
+// above).
+static void wb_learn(WbSpan *sp, int full, uint64_t last) {
+    if (last > sp->hwm) {
+        uint64_t was = sp->hwm;
+        sp->hwm = last;
+        sp->peak = sp->fulls = 0;   // a new extent: the decay window starts again
+        if (plat_inc64(&s_wb_grew) <= 16)
+            rt_log("mem: narrowed write-back of %#llx+%llu KiB: written extent %llu -> %llu KiB",
+                   (unsigned long long)sp->addr, (unsigned long long)(sp->size >> 10), (unsigned long long)(was >> 10),
+                   (unsigned long long)(last >> 10));
+        return;
+    }
+    if (wb_decay < 0) wb_decay = rt_knob("WB_DECAY", "0") == 1;
+    if (!wb_decay) return;
+    if (last > sp->peak) sp->peak = last;
+    if (!full || ++sp->fulls < WB_DECAY_FULLS) return;
+    if (sp->peak <= sp->hwm / 2) {
+        uint64_t was = sp->hwm;
+        sp->hwm = sp->peak;
+        if (plat_inc64(&s_wb_grew) <= 16)
+            rt_log("mem: narrowed write-back of %#llx+%llu KiB: written extent %llu -> %llu KiB (no write past it in %d "
+                   "whole compares)", (unsigned long long)sp->addr, (unsigned long long)(sp->size >> 10),
+                   (unsigned long long)(was >> 10), (unsigned long long)(sp->hwm >> 10), WB_DECAY_FULLS);
+    }
+    sp->peak = sp->fulls = 0;
 }
 
 static int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
@@ -1354,13 +1389,7 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
                 }
                 o += n;
             }
-            if (sp && last > sp->hwm) {
-                uint64_t was = sp->hwm;
-                sp->hwm = last;
-                if (plat_inc64(&s_wb_grew) <= 16)
-                    rt_log("mem: narrowed write-back of %#llx+%llu KiB: written extent %llu -> %llu KiB", (unsigned long long)addr,
-                           (unsigned long long)(size >> 10), (unsigned long long)(was >> 10), (unsigned long long)(last >> 10));
-            }
+            if (sp) wb_learn(sp, lim == size, last);
             wrote_back = 1;
             s_wb_cmp += lim;
         }
